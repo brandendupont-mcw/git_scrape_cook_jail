@@ -1,6 +1,2 @@
-pandas
-numpy
-datawrapper
-PyPDF2<3.0
-opencv-python
-camelot-py[base]
+pdfplumber==0.11.9
+datawrapper==2.1.0

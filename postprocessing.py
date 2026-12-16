@@ -1,241 +1,312 @@
-import camelot
-from datetime import date, timedelta
-import pandas as pd
-import numpy as np
+"""Collect Cook County Sheriff's daily population reports without Camelot.
+
+Run from the repository root. By default, update missing dates in the last
+30 days (including today, Chicago time). Chart publication is opt-in.
+"""
+import argparse
+import csv
+import io
 import os
-from datawrapper import Datawrapper
-import calendar
+import re
+import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+from zoneinfo import ZoneInfo
+
+import pdfplumber
+
+ROOT = Path(__file__).resolve().parent
+DATA_FILE = "cook-jail-data.csv"
+FAILURE_FILE = "scrape_failures.csv"
+FIELDS = ["Date", "Jail Population", "Community Corrections", "Total Male And Female"]
+FAILURE_FIELDS = ["Date", "failed_url", "reason", "attempted_at"]
+BASELINE = "2023-09-17"
+BASE_URL = "https://www.cookcountysheriffil.gov/wp-content/uploads"
+CUSTODY = re.compile(r"^\s*Under\s+the\s+Custody\s+of\s+the\s+Sheriff\s*$", re.I | re.M)
+BEHIND_WALLS = re.compile(r"^\s*Jail\s+Population\s*[-–—]\s*Behind\s+the\s+Walls\s*$", re.I | re.M)
+REPORT_DATE = re.compile(r"^\s*([0-9]{1,2}/[0-9]{1,2}/[0-9]{4})\s*$", re.M)
+NUMBER = r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)"
 
 
-def add_chart_calculation():
- 
-  def get_ordinal_suffix(day: int) -> str:
-    return {1: 'st', 2: 'nd', 3: 'rd'}.get(day % 10, 'th') if day not in (11, 12, 13) else 'th'
-
-  HTML_STRING = """<b style="background-color: rgb(255, 191, 0); padding-left: 3px; padding-right: 3px ">"""
- 
-  
-  jpop = pd.read_csv('data/cook-jail-data.csv', parse_dates=['Date'])
-
-  pfa_start_date = '2023-09-17'
-  most_recent_date = jpop['Date'].max().strftime("%Y-%m-%d")
-
-  pfa_calc = jpop[jpop['Date'].isin([pfa_start_date, most_recent_date])]
-  pfa_diff = pfa_calc.diff().dropna()
-  up_or_down = np.where(pfa_diff['Jail Population'].values[0] < 0, 'down', 'up')
-  pfa_change = pfa_calc.set_index('Date').pct_change().dropna()
-
-  em_up_or_down = np.where(pfa_diff['Community Corrections'].values[0] < 0, 'down', 'up')
-
-  chart_calculation_string = f"<br>On {calendar.month_name[jpop['Date'].max().month]} {str(jpop['Date'].max().day) + get_ordinal_suffix(jpop['Date'].max().day)} the Cook County average daily jail population is {up_or_down} {HTML_STRING}{round(pfa_change['Jail Population'].values[0] * 100, 1 )}%</b> — a difference in ADP of {HTML_STRING}{pfa_diff['Jail Population'].values[0]}</b> since the implementation of the PFA on September 18th."
-
-  em_chart_calculation_string = f"<br>On {calendar.month_name[jpop['Date'].max().month]} {str(jpop['Date'].max().day) + get_ordinal_suffix(jpop['Date'].max().day)} the Cook County average daily electronic monitoring population is {em_up_or_down} {HTML_STRING}{round(pfa_change['Community Corrections'].values[0] * 100, 1 )}%</b> — a difference in individuals on EM of {HTML_STRING}{pfa_diff['Community Corrections'].values[0]}</b> since the implementation of the PFA on September 18th."
-
-  API_KEY = os.environ['DATAWRAPPER_API']
-  dw = Datawrapper(access_token=API_KEY)
-
-  #update jail
-  dw.update_description(chart_id='JoeoH', intro=chart_calculation_string)
-  time.sleep(2)
-  dw.publish_chart(chart_id='JoeoH')
-
-  #update em 
-  dw.update_description(chart_id='GlakD', intro=em_chart_calculation_string)
-  time.sleep(2)
-  dw.publish_chart(chart_id='GlakD')
+def chicago_today():
+    return datetime.now(ZoneInfo("America/Chicago")).date()
 
 
-def get_backfill_dates():
-
-  """
-  This function runs each day. It generates a pandas series of dates in the past 30 days where the jail did not upload data on the same day when the pdf scraper ran.
-  """
-
-  bf_df = pd.read_csv('https://raw.githubusercontent.com/brandendupont-mcw/git_scrape_cook_jail/main/data/cook-jail-data.csv')
-
-  #convert date col to datetime  
-  bf_df['Date'] = pd.to_datetime(bf_df['Date'], errors='coerce')
-
-  #make sure the data is a date
-  assert bf_df['Date'].dtype.type == np.datetime64
-
-  #grab the last 30 days of the dataset
-  last_30 = bf_df.set_index('Date').last('30D')
-
-  #generate a backfill range  
-  backfill_range = pd.date_range(last_30.index.min(), last_30.index.max())
-
-  #return non intersect array of the two date lists
-  # AKA, all dates not stored in the pdf file
-  return pd.Series(np.setxor1d(last_30.index, backfill_range))
+def pdf_url(day, folder=None):
+    folder = folder or day
+    return f"{BASE_URL}/{folder:%Y/%m}/CCSO_BIU_CommunicationsCCDOC_v1_{day:%Y_%m_%d}.pdf"
 
 
-def parse_append_pdf(pdf_day, pdf_month=None, pdf_year=None):
-
-    """
-    A function to parse and append jail data.
-    """
-
-    
-    # import data
-    PAST_JAIL_DATA = pd.read_csv("data/cook-jail-data.csv")
-    FAILED_URL = pd.read_csv("data/failed_url.csv")
-
-  
-    today_yr = date.today().year
-    today_month =  date.today().month
-    
-    # run the scraper on a day lag
-    today_day =  pdf_day
-
-    # add leading zeros to single digit month and days to match the sherrif's pdf template
-    if pdf_month == None:
-        month = "{:02d}".format(today_month)
-    else:
-        month = "{:02d}".format(pdf_month)
-
-    if pdf_year == None:
-        year = "{:02d}".format(today_yr)
-    else:
-        year = "{:02d}".format(pdf_year)
-        
-    day = "{:02d}".format(today_day)
-
-    #drop this later
-    today_month = "{:02d}".format(today_month)
-
-    # create the templated pdf
-    pdf_url = f"https://www.cookcountysheriffil.gov/wp-content/uploads/{year}/{month}/CCSO_BIU_CommunicationsCCDOC_v1_{year}_{month}_{day}.pdf"
+def candidate_urls(day):
+    """Reports near month-end may be uploaded into the following month's folder."""
+    urls = [pdf_url(day)]
+    next_month = day + timedelta(days=3)
+    if next_month.month != day.month:
+        urls.append(pdf_url(day, folder=next_month))
+    return urls
 
 
-    # parse the pdf
+def parse_summary(text, expected_date):
+    """Extract and validate only the three counts in the page-one summary."""
+    marker = CUSTODY.search(text)
+    if not marker:
+        raise ValueError("Custody summary heading not found")
+    date_match = REPORT_DATE.search(text[:marker.start()])
+    if not date_match:
+        raise ValueError("Report date not found above custody summary")
+    report_date = datetime.strptime(date_match.group(1), "%m/%d/%Y").date()
+    if report_date != expected_date:
+        raise ValueError(f"Report date {report_date} does not match requested date {expected_date}")
+    after = text[marker.end():]
+    boundary = BEHIND_WALLS.search(after)
+    if not boundary:
+        raise ValueError("End of custody summary not found")
+    summary = after[:boundary.start()]
+    result = {"Date": report_date.isoformat()}
+    for label in FIELDS[1:]:
+        # Accept the value either on the same line or the following line.
+        pattern = rf"^[ \t]*{re.escape(label)}[ \t]*(?:\n[ \t]*)?({NUMBER})[ \t]*$"
+        matches = re.findall(pattern, summary, re.I | re.M)
+        if len(matches) != 1:
+            raise ValueError(f"Expected exactly one count for {label}; found {len(matches)}")
+        result[label] = int(matches[0].replace(",", ""))
+    if result["Jail Population"] + result["Community Corrections"] != result["Total Male And Female"]:
+        raise ValueError("Jail + community corrections does not equal reported total")
+    return result
+
+
+def parse_pdf(content, expected_date):
+    if not content.startswith(b"%PDF-"):
+        raise ValueError("Response is not a PDF")
+    with pdfplumber.open(io.BytesIO(content)) as document:
+        if not document.pages:
+            raise ValueError("PDF contains no pages")
+        text = document.pages[0].extract_text() or ""
+    return parse_summary(text, expected_date)
+
+
+def fetch_url(url):
+    """Fetch one URL with a timeout and a retry for transient errors."""
+    for attempt in range(2):
+        try:
+            request = Request(url, headers={"User-Agent": "CCJ-jail-population-data/2.0"})
+            with urlopen(request, timeout=20) as response:
+                return response.read()
+        except HTTPError as exc:
+            if exc.code not in (408, 429, 500, 502, 503, 504) or attempt == 1:
+                raise
+        except (URLError, TimeoutError):
+            if attempt == 1:
+                raise
+        time.sleep(2)
+
+
+def download_pdf(day):
+    """Try the date's month first; on 404 try next month's upload folder."""
+    urls = candidate_urls(day)
+    for index, url in enumerate(urls):
+        try:
+            data = fetch_url(url)
+            if index:
+                print(f"Using alternate upload URL for {day}: {url}", flush=True)
+            return data
+        except HTTPError as exc:
+            if exc.code != 404:
+                raise
+            if index == len(urls) - 1:
+                raise ValueError("HTTP 404 at " + "; ".join(urls)) from exc
+
+
+def scrape_one(day):
     try:
-        #parse the pdf table
-        df = camelot.read_pdf(pdf_url)
-        pdf_date = str.replace(str(pdf_url).split(".")[-2].split("/")[-1].split("v1_")[-1], "_", "-")
-        
-        if len(df) == 1:
-            dfs = df[0].df
-
-            dfs.to_csv(f'data/{pdf_date}-parsed-pdf-table.csv', index=False)
-
-            # replace any null values
-            dfs = dfs.replace('', np.nan)
-            # remove any completely null rows
-            dfs = dfs.dropna(axis=1, how='all')
-
-            # split any tables with the table in one row seperated by a /n character
-            if dfs.shape[1] < 2:
-                dfs[[0,1]] = dfs[0].str.split('\n', expand=True)
-                dfs = dfs.replace('', np.nan)
-                dfs = dfs.dropna(axis=1, how='all')
-
-            dfs[0] = dfs[0].str.strip().str.lower().str.replace(" ","-")
-
-            #subset to only include these values
-            dfs = dfs[dfs[0].isin(['total-male-and-female',
-                'jail-population', 'community-corrections'])]
+        return day, parse_pdf(download_pdf(day), day), None
+    except Exception as exc:
+        return day, None, f"{type(exc).__name__}: {exc}"
 
 
-            dfs['Date'] = pdf_date
+def read_history(path):
+    """Preserve existing CSV field values; reject unexpected schema/duplicate dates."""
+    with path.open(encoding="utf-8-sig", newline="") as handle:
+        reader = csv.DictReader(handle)
+        if reader.fieldnames is None or set(reader.fieldnames) != set(FIELDS):
+            raise ValueError(f"Expected CSV columns: {FIELDS}; found {reader.fieldnames}")
+        history = {}
+        for row in reader:
+            if None in row or any(row[field] is None for field in FIELDS):
+                raise ValueError("Malformed historical CSV row")
+            key = date.fromisoformat(row["Date"])
+            if key in history:
+                raise ValueError(f"Duplicate date in existing CSV: {key}")
+            history[key] = row
+    return reader.fieldnames, history
 
-            # make sure the dataframe is the correct size before appending
-            if dfs.shape == (3, 3):
-                
-                dfs[0] = dfs[0].str.strip().str.title().str.replace("-"," ")
-                #pivot data horizontally
-                pdf_table_final = dfs.pivot(index='Date', columns=0, values=1).reset_index()
-                
-                # remove any commas in the table
-                pdf_table_final[['Community Corrections', 'Jail Population',
-            'Total Male And Female']] = pdf_table_final[['Community Corrections', 'Jail Population',
-            'Total Male And Female']].apply(lambda x: x.str.replace(",",""))
-                
-                print(pdf_table_final.head())
-                
-                combine = pd.concat([PAST_JAIL_DATA, pdf_table_final])
-                
-                #ensure types are numeric
-                combine[['Jail Population', 'Community Corrections',
-            'Total Male And Female']].apply(lambda x: pd.to_numeric(x))
-                
-                # ensure dates are dates
-                combine['Date'] = pd.to_datetime(combine['Date'])
 
-                #deduplicate
-                combine = combine.groupby('Date').first().reset_index()
+def atomic_csv(path, fields, rows):
+    """Write to a temporary file, then replace the target only after success."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="",
+                                         dir=path.parent, delete=False) as handle:
+            temp = Path(handle.name)
+            writer = csv.DictWriter(handle, fieldnames=fields, lineterminator="\n")
+            writer.writeheader()
+            writer.writerows(rows)
+        os.replace(temp, path)
+    finally:
+        if temp and temp.exists():
+            temp.unlink()
 
-                #overwrite and save data
-                combine.to_csv('data/cook-jail-data.csv', index=False)
 
+def save_failures(path, failures):
+    # Do not touch the legacy failed_url.csv: it contains concatenated URLs.
+    if not failures:
+        return
+    existing = []
+    if path.exists():
+        with path.open(encoding="utf-8-sig", newline="") as handle:
+            reader = csv.DictReader(handle)
+            if reader.fieldnames != FAILURE_FIELDS:
+                raise ValueError(f"Unexpected failure log columns in {path}")
+            existing = list(reader)
+    atomic_csv(path, FAILURE_FIELDS, existing + failures)
+
+
+def date_range(start, end):
+    if start > end:
+        raise ValueError("Start date must be on or before the end date")
+    return [start + timedelta(days=n) for n in range((end - start).days + 1)]
+
+
+def update_data(data_dir, start, end, dry_run=False, workers=1):
+    path = data_dir / DATA_FILE
+    fields, history = read_history(path)
+    requested = date_range(start, end)
+    missing = [day for day in requested if day not in history]
+    print(f"Existing records: {len(history)}; range {start} to {end}; missing: {len(missing)}", flush=True)
+    successes, failures = [], []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for day, row, error in pool.map(scrape_one, missing):
+            if row is not None:
+                print(f"OK {day}: jail={row['Jail Population']}; community={row['Community Corrections']}; total={row['Total Male And Female']}", flush=True)
+                successes.append(row)
+            else:
+                print(f"FAILED {day}: {error}", flush=True)
+                failures.append({"Date": day.isoformat(), "failed_url": pdf_url(day),
+                                 "reason": error, "attempted_at": datetime.now(ZoneInfo("America/Chicago")).isoformat()})
+    if not dry_run:
+        for row in successes:
+            key = date.fromisoformat(row["Date"])
+            history[key] = row
+        if successes:
+            atomic_csv(path, fields, (history[day] for day in sorted(history)))
+        save_failures(data_dir / FAILURE_FILE, failures)
+    print(f"{'DRY RUN (no files written): would add' if dry_run else 'Added'} {len(successes)}; failed {len(failures)}; already present {len(requested) - len(missing)}.", flush=True)
+    return successes, failures
+
+
+def ordinal(day):
+    suffix = "th" if 11 <= day % 100 <= 13 else {1: "st", 2: "nd", 3: "rd"}.get(day % 10, "th")
+    return f"{day}{suffix}"
+
+
+def chart_descriptions(data_dir):
+    """Keep the existing chart IDs and PFA comparison date."""
+    _, history = read_history(data_dir / DATA_FILE)
+    if not history:
+        raise ValueError("No historical records")
+    baseline = history[date.fromisoformat(BASELINE)]
+    latest_date = max(history)
+    latest = history[latest_date]
+    highlight = '<b style="background-color: rgb(255, 191, 0); padding-left: 3px; padding-right: 3px">'
+    descriptions = {}
+    for chart, field, name in [
+        ("JoeoH", "Jail Population", "jail"),
+        ("GlakD", "Community Corrections", "community corrections"),
+    ]:
+        old, new = float(baseline[field]), float(latest[field])
+        delta = new - old
+        if old == 0:
+            comparison = f"changed by {delta:+,.0f} people"
+        elif delta == 0:
+            comparison = "unchanged"
         else:
-            print("PDF Report Name: ", pdf_url, " had more than one table")
-            print("unsuccessful pdf table parse:",pdf_url)
-
-    except:
-        url_failed = True
-        print("unsuccessful:",pdf_url)
-        # save failed url if the pdf broke
-        if url_failed == True:
-
-            # add the failed dataset to pandas
-            FAILED_URL['failed_url'] = FAILED_URL['failed_url'].add(pdf_url)
-
-            #overwrite and save data
-            FAILED_URL.to_csv('data/failed_url.csv', index=False)
+            direction = "down" if delta < 0 else "up"
+            comparison = f"{direction} {highlight}{abs(delta / old * 100):.1f}%</b> ({highlight}{abs(delta):,.0f}</b> {'fewer' if delta < 0 else 'more'} people)"
+        descriptions[chart] = (
+            f"<br>On {latest_date:%B} {ordinal(latest_date.day)}, {latest_date.year}, "
+            f"the Cook County {name} population was {comparison} compared with September 17, "
+            "2023, the day before the implementation of the PFA."
+        )
+    return descriptions
 
 
+def publish_charts(data_dir):
+    # Imported only for explicit publication, so local scraper tests need no API key.
+    from datawrapper import Datawrapper
+
+    token = os.environ.get("DATAWRAPPER_API")
+    if not token:
+        raise RuntimeError("DATAWRAPPER_API is not set; charts were not published")
+    dw = Datawrapper(access_token=token)
+    for chart, description in chart_descriptions(data_dir).items():
+        dw.update_description(chart_id=chart, intro=description)
+        time.sleep(2)
+        dw.publish_chart(chart_id=chart)
+        print(f"Published chart {chart}", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data-dir", type=Path, default=ROOT / "data",
+                        help="Directory containing the historical CSV (default: repository data/)")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--date", type=date.fromisoformat, help="One report date (YYYY-MM-DD)")
+    group.add_argument("--start-date", type=date.fromisoformat, help="First date of a backfill")
+    group.add_argument("--publish-only", action="store_true", help="Publish chart descriptions without scraping")
+    parser.add_argument("--end-date", type=date.fromisoformat, help="Last backfill date, inclusive (default: today)")
+    parser.add_argument("--pdf", type=Path, help="Local PDF to validate; requires --date and never writes files")
+    parser.add_argument("--dry-run", action="store_true", help="Fetch and validate without changing any files")
+    parser.add_argument("--workers", type=int, choices=range(1, 5), default=1, help="Concurrent downloads (1–4; default 1)")
+    args = parser.parse_args()
+
+    if args.end_date and not args.start_date:
+        parser.error("--end-date requires --start-date")
+    if args.pdf:
+        if not args.date:
+            parser.error("--pdf requires --date")
+        row = parse_pdf(args.pdf.read_bytes(), args.date)
+        print("Local PDF validated; no CSV or charts changed.")
+        print(",".join(FIELDS))
+        print(",".join(str(row[field]) for field in FIELDS))
+        return 0
+    if args.publish_only:
+        if args.dry_run:
+            for chart, description in chart_descriptions(args.data_dir).items():
+                print(f"{chart}: {description}")
+            return 0
+        publish_charts(args.data_dir)
+        return 0
+
+    today = chicago_today()
+    if args.date:
+        start = end = args.date
+    elif args.start_date:
+        start, end = args.start_date, args.end_date or today
+    else:
+        start, end = today - timedelta(days=29), today
+    successes, failures = update_data(args.data_dir, start, end, args.dry_run, args.workers)
+    # Missing/invalid public reports are logged, not imputed. A targeted date or
+    # explicit backfill with any failures returns nonzero for easy review.
+    # A 404 is a normal missing/not-yet-posted report in the daily workflow.
+    # Other errors (network/changed PDF/validation) flag the workflow for review.
+    hard_failures = [failure for failure in failures if not failure["reason"].startswith("ValueError: HTTP 404 at ")]
+    return 1 if hard_failures or (failures and (args.date or args.start_date)) else 0
 
 
 if __name__ == "__main__":
-
-    today_day =  date.today().day
-    weekday = date.today().weekday()
-
-    backfill_dates = get_backfill_dates()
-
-    print("The number of backfill dates is: ", len(backfill_dates))
-
-    #on mondays parse pdfs that are updated on the weekend
-    if weekday == 0:
-
-        saturday = (date.today() - timedelta(days = 2)).day
-        sunday = (date.today() - timedelta(days = 1)).day
-
-        for pdf_day in [today_day, saturday, sunday]:
-            
-            parse_append_pdf(pdf_day=pdf_day)
-        
-        # perform any backfill pdf parsing 
-        if len(backfill_dates) > 0:
-        
-            for day in backfill_dates:
-
-                parse_append_pdf(pdf_day=day.day, pdf_month=day.month, pdf_year=day.year)
-
-        
-
-
-    # parse pdfs normally Tuesday-Friday
-    elif (weekday > 0) & ( weekday < 5):
-
-        parse_append_pdf(pdf_day=today_day)
-
-    
-        # perform any backfill pdf parsing 
-        if len(backfill_dates) > 0:
-        
-            for day in backfill_dates:
-
-                parse_append_pdf(pdf_day=day.day, pdf_month=day.month, pdf_year=day.year)
-              
-
-    #run chart update
-    print('chart is updating')
-    add_chart_calculation()
-
-
-
-
-
+    raise SystemExit(main())
